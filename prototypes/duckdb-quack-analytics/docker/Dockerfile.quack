@@ -1,0 +1,18 @@
+# Minimal DuckDB container that runs the Quack remote-protocol server.
+#
+# The official duckdb/duckdb image ships the CLI; we install the quack and
+# httpfs extensions at build time so the container can come up offline.
+
+FROM duckdb/duckdb:v1.4.0
+
+# Pre-install extensions so we don't need network at runtime.
+RUN duckdb -c "INSTALL httpfs; INSTALL quack;"
+
+# Entry script: load init SQL (passed as $1), then start the Quack server
+# bound to all interfaces inside the container. The reverse proxy in front of
+# this in production is responsible for TLS and auth.
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+EXPOSE 4214
+ENTRYPOINT ["/entrypoint.sh"]

@@ -19,6 +19,12 @@ Also we are supporting and looking for contribution for project:
 
 * [practical test automation by examples](https://github.com/atinfo/at.info-knowledge-base)
 
+# Prototypes
+
+Self-contained reference implementations that live in this repo:
+
+* [DuckDB + Quack test-automation analytics](prototypes/duckdb-quack-analytics/README.md) — per-tenant analytics over JUnit-style test runs stored as Parquet in object storage.
+
 # Notifications
 Press [like](https://github.com/atinfo/awesome-test-automation/stargazers) to support us and [watch](https://github.com/atinfo/awesome-test-automation/subscription) repository to receive updates.
 
