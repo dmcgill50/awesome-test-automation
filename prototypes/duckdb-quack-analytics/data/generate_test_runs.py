@@ -30,7 +30,16 @@ class TestSpec:
     suite: str
     name: str
     base_duration_ms: int
-    flake_rate: float  # probability of a spurious failure on a passing commit
+    flake_rate: float  # probability of a spurious failure on any single rerun
+
+
+@dataclass(frozen=True)
+class Commit:
+    branch: str
+    sha: str
+    # If set, tests in this suite tend to fail deterministically on this commit
+    # — this is what shows up as "this commit broke checkout".
+    broken_suite: str | None
 
 
 def build_test_catalog(seed: int) -> list[TestSpec]:
@@ -50,8 +59,39 @@ def build_test_catalog(seed: int) -> list[TestSpec]:
     return catalog
 
 
-def commit_sha(run_id: int, branch: str) -> str:
-    return hashlib.sha1(f"{branch}:{run_id}".encode()).hexdigest()[:12]
+def build_commit_pool(
+    rng: random.Random, days: int, today: datetime
+) -> dict[object, list[Commit]]:
+    """Generate a few authored commits per day, optionally with a broken suite.
+
+    A real CI re-runs the same merge commit many times (retries, nightly
+    re-execution, parallel jobs), so we want runs to share commit_sha. Each day
+    gets 2-4 commits across the branch pool.
+    """
+    pool: dict[object, list[Commit]] = {}
+    for day_offset in range(days):
+        day = today - timedelta(days=day_offset)
+        commits_today: list[Commit] = []
+        for i in range(rng.randint(2, 4)):
+            branch = rng.choice(BRANCHES)
+            sha = hashlib.sha1(
+                f"{branch}:{day.date().isoformat()}:{i}:{rng.random()}".encode()
+            ).hexdigest()[:12]
+            broken_suite = rng.choice(SUITES) if rng.random() < 0.08 else None
+            commits_today.append(Commit(branch=branch, sha=sha, broken_suite=broken_suite))
+        pool[day.date()] = commits_today
+    return pool
+
+
+def pick_commit(
+    rng: random.Random, pool: dict[object, list[Commit]], day: datetime
+) -> Commit:
+    """Pick a commit to test in this run: usually today's, occasionally yesterday's."""
+    candidates: list[Commit] = list(pool.get(day.date(), []))
+    yesterday = (day - timedelta(days=1)).date()
+    if yesterday in pool and rng.random() < 0.3:
+        candidates = candidates + pool[yesterday]
+    return rng.choice(candidates) if candidates else Commit("main", "0" * 12, None)
 
 
 def generate_run(
@@ -60,13 +100,11 @@ def generate_run(
     run_id: int,
     started_at: datetime,
     catalog: list[TestSpec],
-    broken_commit: bool,
+    commit: Commit,
 ) -> list[dict]:
-    branch = rng.choice(BRANCHES)
-    sha = commit_sha(run_id, branch)
     rows: list[dict] = []
     for spec in catalog:
-        if broken_commit and spec.suite == "checkout" and rng.random() < 0.6:
+        if commit.broken_suite == spec.suite and rng.random() < 0.6:
             status = "failed"
         elif rng.random() < spec.flake_rate:
             status = "failed"
@@ -81,8 +119,8 @@ def generate_run(
                 "test": spec.name,
                 "status": status,
                 "duration_ms": int(spec.base_duration_ms * jitter),
-                "branch": branch,
-                "commit_sha": sha,
+                "branch": commit.branch,
+                "commit_sha": commit.sha,
                 "started_at": started_at,
             }
         )
@@ -114,14 +152,16 @@ def main() -> None:
 
     total_rows = 0
     for tenant in tenants:
+        # Each tenant gets its own commit history so shas don't collide.
+        commit_pool = build_commit_pool(rng, args.days, today)
         for day_offset in range(args.days):
             day = today - timedelta(days=day_offset)
-            broken_commit = rng.random() < 0.08
             rows: list[dict] = []
             for r in range(args.runs_per_day):
                 started_at = day + timedelta(minutes=rng.randint(0, 24 * 60 - 1))
                 run_id = int(started_at.timestamp())
-                rows.extend(generate_run(rng, tenant, run_id, started_at, catalog, broken_commit))
+                commit = pick_commit(rng, commit_pool, day)
+                rows.extend(generate_run(rng, tenant, run_id, started_at, catalog, commit))
             path = write_partition(args.out, tenant, day, rows)
             total_rows += len(rows)
             print(f"  wrote {len(rows):>5} rows -> {path}")
