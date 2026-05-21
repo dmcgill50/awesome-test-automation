@@ -1,0 +1,95 @@
+# Smoke-test the DuckDB+Quack analytics prototype on every PR that touches it.
+#
+# This doesn't bring up the docker stack — it exercises the generator, the
+# JUnit ingester, and every SQL query against local Parquet. That's enough to
+# catch the kind of generator/query mismatch we shipped in PR #2.
+
+name: duckdb-quack-prototype
+
+on:
+  pull_request:
+    paths:
+      - 'prototypes/duckdb-quack-analytics/**'
+      - '.github/workflows/duckdb-quack-prototype.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'prototypes/duckdb-quack-analytics/**'
+      - '.github/workflows/duckdb-quack-prototype.yml'
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: prototypes/duckdb-quack-analytics
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: prototypes/duckdb-quack-analytics/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate synthetic dataset
+        run: python data/generate_test_runs.py --out ./_data --tenants acme,globex --days 14 --runs-per-day 8
+
+      - name: Ingest the JUnit fixture
+        run: |
+          python ingest/junit_to_parquet.py \
+            --glob "examples/*.xml" \
+            --tenant acme --run-id 999000001 \
+            --branch main --commit deadbeefcafe \
+            --out ./_data
+
+      - name: Run every SQL query and assert key panels return rows
+        run: |
+          python - <<'PY'
+          import sys
+          import duckdb
+
+          con = duckdb.connect()
+          con.execute(open('sql/init.local.sql').read())
+
+          failures = []
+
+          for query in sorted([
+              'sql/queries/flaky_tests.sql',
+              'sql/queries/pass_rate_trend.sql',
+              'sql/queries/slowest_tests.sql',
+              'sql/queries/per_suite_health.sql',
+          ]):
+              sql = open(query).read()
+              params = {'tenant': 'acme'} if '$tenant' in sql else None
+              try:
+                  rows = (con.execute(sql, params) if params else con.execute(sql)).fetchall()
+              except Exception as e:
+                  failures.append(f'{query}: raised {e!r}')
+                  continue
+              print(f'{query}: {len(rows)} rows')
+              # The panels below MUST have data given the default dataset;
+              # an empty result almost always means a generator/query drift.
+              if query in {
+                  'sql/queries/flaky_tests.sql',
+                  'sql/queries/slowest_tests.sql',
+                  'sql/queries/per_suite_health.sql',
+              } and not rows:
+                  failures.append(f'{query}: returned 0 rows (expected > 0)')
+
+          # Verify the ingested JUnit data is visible through the same view.
+          ingested = con.execute(
+              "SELECT count(*) FROM test_runs WHERE commit_sha = 'deadbeefcafe'"
+          ).fetchone()[0]
+          if ingested != 7:
+              failures.append(f'JUnit ingest: expected 7 rows, got {ingested}')
+          else:
+              print(f'JUnit ingest: {ingested} rows visible via test_runs view')
+
+          if failures:
+              print('\nFAILURES:', *failures, sep='\n  - ')
+              sys.exit(1)
+          PY
