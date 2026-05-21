@@ -9,12 +9,21 @@ DATA_DIR := _data
 TENANTS ?= acme,globex
 DAYS ?= 30
 
-.PHONY: demo data up down queries clean local
+.PHONY: demo data ingest up down queries clean local
 
 demo: data up queries
 
 data:
 	$(PYTHON) data/generate_test_runs.py --out $(DATA_DIR) --tenants $(TENANTS) --days $(DAYS)
+
+# Convert the bundled JUnit fixture into Parquet under $(DATA_DIR). Useful for
+# smoke-testing ingest/junit_to_parquet.py without a real CI run.
+ingest:
+	$(PYTHON) ingest/junit_to_parquet.py \
+	    --glob "examples/*.xml" \
+	    --tenant acme --run-id 999000001 \
+	    --branch main --commit deadbeefcafe \
+	    --out $(DATA_DIR)
 
 up:
 	$(COMPOSE) up -d --build
